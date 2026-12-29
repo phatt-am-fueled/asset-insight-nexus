@@ -1,0 +1,15 @@
+target
+legacy
+data
+data-backup
+*.db
+*.db-wal
+*.db-shm
+*.log
+.git
+.gitignore
+.cache
+__pycache__
+.env
+.env.*
+NOTES.md

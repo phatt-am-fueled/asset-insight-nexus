@@ -1,0 +1,23 @@
+services:
+  ain:
+    build: .
+    image: asset-insight-rs:local
+    container_name: asset-insight-nexus
+    ports:
+      - "${AINS_PORT:-6790}:6767"
+    environment:
+      - AINS_BIND=0.0.0.0:6767
+      - AINS_PORT=6767
+      - AINS_WEB=/app/web
+      - AINS_DATA=/app/data/ain.db
+      # AI providers (optional) — read from shell / .env (see .env.example)
+      - AINS_AI_BASE=${AINS_AI_BASE:-}
+      - AINS_AI_KEY=${AINS_AI_KEY:-}
+      - AINS_AI_MODEL=${AINS_AI_MODEL:-}
+    volumes:
+      # named volume: keeps SQLite (WAL) durable on Docker Desktop
+      - ain-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  ain-data:
