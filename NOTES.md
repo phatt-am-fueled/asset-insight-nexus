@@ -189,3 +189,11 @@
 - Mobile ≤760: ซ่อน sparkline ในแถว holdings/watch, กริด 5 คอลัมน์ `32px 1fr 58px minmax(90px,auto) 24px`, ตัวเลข nowrap
 - Mobile ≤640: topbar เหลือแถวเดียว 58px (logo 38, ชื่อ 19px, ซ่อน sub, chip เหลือ "● พร้อม/● ออฟไลน์" ด้วย ::before, icon 32)
 - ทดสอบ browse 1280/390: ledgerDisp none, divRow "KT-JEPQ · 27,487.28 หน่วย · คาด ฿0.0782/หน่วย · ลดจำนวนหน่วย", detail h3 ไทย legend 1 อันใต้กราฟ, MA card "ไม่พอ / ข้อมูลยังไม่พอ (ต้อง ≥ 20 แท่ง — มี 13 แท่ง)…"; mobile tbH 58, pf row 72px ครบ 8 แถว, div-row 108px อ่านง่าย, sw=390 ไม่ล้น
+
+## Release v1.0.0 (2026-12-30, รอบ 37)
+- ขึ้น GitHub `phatt-am-fueled/asset-insight-nexus` (public) — commit `e61c676`, tag `1.0.0`
+- .gitignore: data/, data-backup/, legacy/, target/, .env*, *.db*, *.log ฯลฯ — data ส่วนตัวไม่ขึ้น repo; secret scan ใน staged diff ผ่าน
+- Dockerfile: เลิก COPY data เข้า image → mkdir /app/data; compose: named volume ain-data; .dockerignore เพิ่ม data, .env, NOTES.md
+- ย้ายรูปเก่าที่ไม่ใช้แล้ว (hero.jpg, watch.jpg, bg-main-opt1/2, bg-hero-silver-old, bg-hero2-opt-v0-old) → legacy/old-art/ (web/art 26M → 17M)
+- Cargo 0.1.0 → 1.0.0; README เขียนใหม่ (v1.0.0, named volume, backup API, workflow)
+- Branch protection: ruleset protect-main-mr-only (pull_request required_approving_review_count 0, required_review_thread_resolution, deletion, non_fast_forward; bypass_actors = none) — ทดสอบ push ตรงถูกปฏิเสธ (GH013) แล้วreset กลับ
