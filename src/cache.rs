@@ -70,7 +70,124 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_ledger_ts ON ledger(ts DESC);
              CREATE INDEX IF NOT EXISTS idx_ledger_ref ON ledger(ref);",
         )?;
+        let _ = conn.execute("ALTER TABLE analytics ADD COLUMN user_id INTEGER", []);
+        let _ = conn.execute("ALTER TABLE ledger ADD COLUMN user_id INTEGER", []);
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS users (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+               pass_hash TEXT NOT NULL,
+               salt TEXT NOT NULL,
+               created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS sessions (
+               token TEXT PRIMARY KEY,
+               user_id INTEGER NOT NULL,
+               created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS portfolio_history (
+               user_id INTEGER NOT NULL,
+               day TEXT NOT NULL,
+               ts INTEGER NOT NULL,
+               value REAL NOT NULL DEFAULT 0,
+               cost REAL NOT NULL DEFAULT 0,
+               cash REAL NOT NULL DEFAULT 0,
+               realized REAL NOT NULL DEFAULT 0,
+               PRIMARY KEY (user_id, day)
+             );",
+        )?;
         Ok(Self { conn: Mutex::new(conn) })
+    }
+    fn uo(uid: i64) -> Option<i64> { if uid > 0 { Some(uid) } else { None } }
+    fn pkey(uid: i64) -> String { if uid > 0 { format!("portfolio|u{}", uid) } else { "portfolio".to_string() } }
+
+    // ---------- auth: users & sessions ----------
+    pub fn count_users(&self) -> i64 {
+        let conn = match self.conn.lock() { Ok(c) => c, Err(_) => return 0 };
+        conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get::<_, i64>(0)).unwrap_or(0)
+    }
+    pub fn create_user(&self, username: &str, pass_hash: &str, salt: &str) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO users(username, pass_hash, salt, created_at) VALUES(?1,?2,?3,?4)",
+            params![username, pass_hash, salt, now()],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+    pub fn find_user(&self, username: &str) -> Option<(i64, String, String)> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT id, pass_hash, salt FROM users WHERE username = ?1 COLLATE NOCASE",
+            params![username],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).ok()
+    }
+    pub fn get_user(&self, id: i64) -> Option<(i64, String)> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row("SELECT id, username FROM users WHERE id=?1", params![id], |r| Ok((r.get(0)?, r.get(1)?))).ok()
+    }
+    pub fn list_users(&self) -> Vec<serde_json::Value> {
+        let conn = match self.conn.lock() { Ok(c) => c, Err(_) => return vec![] };
+        let mut out = Vec::new();
+        if let Ok(mut st) = conn.prepare("SELECT id, username, created_at FROM users ORDER BY id ASC") {
+            if let Ok(iter) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))) {
+                for (id, username, created_at) in iter.flatten() {
+                    out.push(serde_json::json!({ "id": id, "username": username, "created_at": created_at }));
+                }
+            }
+        }
+        out
+    }
+    pub fn create_session(&self, user_id: i64, token: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("INSERT OR REPLACE INTO sessions(token, user_id, created_at) VALUES(?1,?2,?3)", params![token, user_id, now()])?;
+        Ok(())
+    }
+    pub fn session_user(&self, token: &str) -> Option<i64> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row("SELECT user_id FROM sessions WHERE token=?1", params![token], |r| r.get(0)).ok()
+    }
+    pub fn delete_session(&self, token: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute("DELETE FROM sessions WHERE token=?1", params![token]);
+        }
+    }
+    /// first account adopts legacy single-user data
+    pub fn adopt_legacy(&self, uid: i64) {
+        if let Ok(conn) = self.conn.lock() {
+            if let Ok(pv) = conn.query_row("SELECT v FROM kv WHERE k='portfolio'", [], |r| r.get::<_, String>(0)) {
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO kv(k, v, ts) VALUES(?1, ?2, ?3)",
+                    params![Self::pkey(uid), pv, now()],
+                );
+            }
+            let _ = conn.execute("UPDATE ledger SET user_id=?1 WHERE user_id IS NULL", params![uid]);
+            let _ = conn.execute("UPDATE analytics SET user_id=?1 WHERE user_id IS NULL", params![uid]);
+        }
+    }
+
+    // ---------- portfolio history snapshots ----------
+    pub fn upsert_history(&self, uid: i64, day: &str, value: f64, cost: f64, cash: f64, realized: f64) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "INSERT INTO portfolio_history(user_id, day, ts, value, cost, cash, realized) VALUES(?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(user_id, day) DO UPDATE SET ts=?3, value=?4, cost=?5, cash=?6, realized=?7",
+                params![uid, day, now(), value, cost, cash, realized],
+            );
+        }
+    }
+    pub fn list_history(&self, uid: i64, limit: i64) -> Vec<serde_json::Value> {
+        let conn = match self.conn.lock() { Ok(c) => c, Err(_) => return vec![] };
+        let mut out = Vec::new();
+        if let Ok(mut st) = conn.prepare("SELECT day, ts, value, cost, cash, realized FROM portfolio_history WHERE user_id=?1 ORDER BY day DESC LIMIT ?2") {
+            if let Ok(iter) = st.query_map(params![uid, limit], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?, r.get::<_, f64>(4)?, r.get::<_, f64>(5)?))) {
+                for (day, ts, value, cost, cash, realized) in iter.flatten() {
+                    out.push(serde_json::json!({ "day": day, "ts": ts, "value": value, "cost": cost, "cash": cash, "realized": realized }));
+                }
+            }
+        }
+        out.reverse();
+        out
     }
 
     pub fn get_json(&self, key: &str, ttl: i64) -> Option<serde_json::Value> {
@@ -139,46 +256,48 @@ impl Store {
     }
 
     // ---------- portfolio (assets/watchlist) ----------
-    pub fn get_portfolio(&self) -> Option<serde_json::Value> {
+    pub fn get_portfolio(&self, uid: i64) -> Option<serde_json::Value> {
         let conn = self.conn.lock().ok()?;
+        let key = Self::pkey(uid);
         let (v, _ts): (String, i64) = conn
-            .query_row("SELECT v, ts FROM kv WHERE k='portfolio'", [], |r| {
+            .query_row("SELECT v, ts FROM kv WHERE k=?1", params![key], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .ok()?;
         serde_json::from_str(&v).ok()
     }
 
-    pub fn set_portfolio(&self, v: &serde_json::Value) {
+    pub fn set_portfolio(&self, uid: i64, v: &serde_json::Value) {
         if let Ok(conn) = self.conn.lock() {
+            let key = Self::pkey(uid);
             let _ = conn.execute(
-                "INSERT INTO kv(k,v,ts) VALUES('portfolio',?1,?2)
-                 ON CONFLICT(k) DO UPDATE SET v=?1, ts=?2",
-                params![v.to_string(), now()],
+                "INSERT INTO kv(k,v,ts) VALUES(?1,?2,?3)
+                 ON CONFLICT(k) DO UPDATE SET v=?2, ts=?3",
+                params![key, v.to_string(), now()],
             );
         }
     }
 
     // ---------- AI analysis history ----------
-    pub fn push_analysis(&self, symbol: &str, market: &str, kind: &str, payload: &serde_json::Value) -> Result<i64> {
+    pub fn push_analysis(&self, uid: i64, symbol: &str, market: &str, kind: &str, payload: &serde_json::Value) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO analytics(symbol, market, kind, payload, ts) VALUES(?1,?2,?3,?4,?5)",
-            params![symbol.to_uppercase(), market.to_uppercase(), kind, payload.to_string(), now()],
+            "INSERT INTO analytics(symbol, market, kind, payload, ts, user_id) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![symbol.to_uppercase(), market.to_uppercase(), kind, payload.to_string(), now(), Self::uo(uid)],
         )?;
         Ok(conn.last_insert_rowid())
     }
 
-    pub fn delete_analysis(&self, id: i64) -> Result<usize> {
+    pub fn delete_analysis(&self, uid: i64, id: i64) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn.execute("DELETE FROM analytics WHERE id=?1", params![id])?)
+        Ok(conn.execute("DELETE FROM analytics WHERE id=?1 AND user_id IS ?2", params![id, Self::uo(uid)])?)
     }
 
-    pub fn list_analysis(&self, symbol: &str, market: &str, kind: Option<&str>, limit: i64) -> Vec<serde_json::Value> {
+    pub fn list_analysis(&self, uid: i64, symbol: &str, market: &str, kind: Option<&str>, limit: i64) -> Vec<serde_json::Value> {
         let conn = match self.conn.lock() { Ok(c) => c, Err(_) => return vec![] };
         let sql = match kind {
-            Some(_) => "SELECT id, kind, payload, ts FROM analytics WHERE symbol=?1 AND market=?2 AND kind=?3 ORDER BY ts DESC LIMIT ?4",
-            None => "SELECT id, kind, payload, ts FROM analytics WHERE symbol=?1 AND market=?2 ORDER BY ts DESC LIMIT ?3",
+            Some(_) => "SELECT id, kind, payload, ts FROM analytics WHERE symbol=?1 AND market=?2 AND kind=?3 AND user_id IS ?4 ORDER BY ts DESC LIMIT ?5",
+            None => "SELECT id, kind, payload, ts FROM analytics WHERE symbol=?1 AND market=?2 AND user_id IS ?3 ORDER BY ts DESC LIMIT ?4",
         };
         let mut out = Vec::new();
         let read = |id: i64, k: String, p: String, t: i64| -> Option<serde_json::Value> {
@@ -187,7 +306,7 @@ impl Store {
         };
         let res = match kind {
             Some(k) => conn.prepare(sql).ok().and_then(|mut stmt| {
-                let iter = stmt.query_map(params![symbol.to_uppercase(), market.to_uppercase(), k, limit], |r| {
+                let iter = stmt.query_map(params![symbol.to_uppercase(), market.to_uppercase(), k, Self::uo(uid), limit], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 }).ok()?;
                 for row in iter.flatten() {
@@ -197,7 +316,7 @@ impl Store {
                 Some(())
             }),
             None => conn.prepare(sql).ok().and_then(|mut stmt| {
-                let iter = stmt.query_map(params![symbol.to_uppercase(), market.to_uppercase(), limit], |r| {
+                let iter = stmt.query_map(params![symbol.to_uppercase(), market.to_uppercase(), Self::uo(uid), limit], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 }).ok()?;
                 for row in iter.flatten() {
@@ -211,11 +330,11 @@ impl Store {
         out
     }
 
-    pub fn latest_summaries(&self, limit: i64) -> Vec<serde_json::Value> {
+    pub fn latest_summaries(&self, uid: i64, limit: i64) -> Vec<serde_json::Value> {
         let conn = match self.conn.lock() { Ok(c) => c, Err(_) => return vec![] };
-        let sql = "SELECT symbol, market, payload, ts FROM analytics a                    WHERE kind='summary' AND ts = (SELECT MAX(ts) FROM analytics b                    WHERE b.symbol=a.symbol AND b.market=a.market AND b.kind='summary')                    ORDER BY ts DESC LIMIT ?1";
+        let sql = "SELECT symbol, market, payload, ts FROM analytics a WHERE a.kind='summary' AND a.user_id IS ?2 AND ts = (SELECT MAX(ts) FROM analytics b WHERE b.symbol=a.symbol AND b.market=a.market AND b.kind='summary' AND b.user_id IS ?2) ORDER BY ts DESC LIMIT ?1";
         let mut stmt = match conn.prepare(sql) { Ok(s) => s, Err(_) => return vec![] };
-        let iter = stmt.query_map(params![limit], |r| {
+        let iter = stmt.query_map(params![limit, Self::uo(uid)], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -233,6 +352,20 @@ impl Store {
                 .collect(),
             Err(_) => vec![],
         }
+    }
+
+    pub fn list_all_analysis(&self, uid: i64) -> Vec<serde_json::Value> {
+        let conn = match self.conn.lock() { Ok(c) => c, Err(_) => return vec![] };
+        let mut out = Vec::new();
+        if let Ok(mut st) = conn.prepare("SELECT id, symbol, market, kind, payload, ts FROM analytics WHERE user_id IS ?1 ORDER BY ts DESC") {
+            if let Ok(iter) = st.query_map(params![Self::uo(uid)], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?))) {
+                for (id, symbol, market, kind, payload_s, ts) in iter.flatten() {
+                    let payload = serde_json::from_str::<serde_json::Value>(&payload_s).unwrap_or(serde_json::json!({}));
+                    out.push(serde_json::json!({ "id": id, "symbol": symbol, "market": market, "kind": kind, "payload": payload, "ts": ts }));
+                }
+            }
+        }
+        out
     }
 
     // ---------- stats & dump ----------
@@ -334,7 +467,7 @@ impl Store {
     pub fn stats(&self) -> serde_json::Value {
         let path = db_path();
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let port = self.get_portfolio().unwrap_or(serde_json::json!({}));
+        let port = self.get_portfolio(0).unwrap_or(serde_json::json!({}));
         let assets_n = port.get("assets").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
         let watch_n = port.get("watchlist").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
         let saved_at = {
@@ -419,21 +552,21 @@ impl Store {
         })
     }
     // ---------- cash ledger (dividends / auto-redemption / buys) ----------
-    pub fn push_ledger(&self, kind: &str, symbol: Option<&str>, market: Option<&str>, ccy: &str, amount: f64, amount_thb: f64, wallet_id: Option<&str>, ref_key: Option<&str>, note: Option<&str>, meta: Option<&serde_json::Value>) -> Result<i64> {
+    pub fn push_ledger(&self, uid: i64, kind: &str, symbol: Option<&str>, market: Option<&str>, ccy: &str, amount: f64, amount_thb: f64, wallet_id: Option<&str>, ref_key: Option<&str>, note: Option<&str>, meta: Option<&serde_json::Value>) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
         let meta_s = meta.map(|m| m.to_string());
         conn.execute(
-            "INSERT INTO ledger(ts, kind, symbol, market, ccy, amount, amount_thb, wallet_id, ref, note, meta) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![now(), kind, symbol.map(|s| s.to_uppercase()), market.map(|s| s.to_uppercase()), ccy, amount, amount_thb, wallet_id, ref_key, note, meta_s],
+            "INSERT INTO ledger(ts, kind, symbol, market, ccy, amount, amount_thb, wallet_id, ref, note, meta, user_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![now(), kind, symbol.map(|s| s.to_uppercase()), market.map(|s| s.to_uppercase()), ccy, amount, amount_thb, wallet_id, ref_key, note, meta_s, Self::uo(uid)],
         )?;
         Ok(conn.last_insert_rowid())
     }
 
-    pub fn list_ledger(&self, limit: i64) -> Vec<serde_json::Value> {
+    pub fn list_ledger(&self, uid: i64, limit: i64) -> Vec<serde_json::Value> {
         let conn = match self.conn.lock() { Ok(c) => c, Err(_) => return vec![] };
         let mut out = Vec::new();
-        if let Ok(mut st) = conn.prepare("SELECT id, ts, kind, symbol, market, ccy, amount, amount_thb, wallet_id, ref, note, meta FROM ledger ORDER BY ts DESC, id DESC LIMIT ?1") {
-            if let Ok(iter) = st.query_map(params![limit], |r| {
+        if let Ok(mut st) = conn.prepare("SELECT id, ts, kind, symbol, market, ccy, amount, amount_thb, wallet_id, ref, note, meta FROM ledger WHERE user_id IS ?1 ORDER BY ts DESC, id DESC LIMIT ?2") {
+            if let Ok(iter) = st.query_map(params![Self::uo(uid), limit], |r| {
                 Ok((
                     r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?,
@@ -455,9 +588,9 @@ impl Store {
         out
     }
 
-    pub fn delete_ledger(&self, id: i64) -> Result<usize> {
+    pub fn delete_ledger(&self, uid: i64, id: i64) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn.execute("DELETE FROM ledger WHERE id=?1", params![id])?)
+        Ok(conn.execute("DELETE FROM ledger WHERE id=?1 AND user_id IS ?2", params![id, Self::uo(uid)])?)
     }
 
     // ---------- dividends ----------

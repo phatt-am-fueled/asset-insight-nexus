@@ -6,7 +6,7 @@ description = "Asset Insight Nexus Rust backend — same API surface, faster, do
 rust-version = "1.74"
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "fs", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "fs", "signal", "sync"] }
 axum = "0.7"
 tower-http = { version = "0.5", features = ["fs", "cors", "trace", "set-header"] }
 serde = { version = "1", features = ["derive"] }

@@ -19,6 +19,9 @@ pub struct AppState {
     #[allow(dead_code)]
     pub secret: Option<String>,
     pub http: reqwest::Client,
+    /// จำกัดจำนวนงานที่ยิงออกไปพร้อมกัน (กัน rate limit ตอนวิเคราะห์ทั้งพอร์ต)
+    pub news_sem: std::sync::Arc<tokio::sync::Semaphore>,
+    pub ai_sem: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 async fn health() -> Json<Value> {
@@ -76,18 +79,63 @@ async fn news_ep(
     let symbol = q.get("symbol").cloned().unwrap_or_default();
     let market = q.get("market").cloned().unwrap_or_default();
     let name = q.get("name").cloned().unwrap_or_default();
+    let force = q.get("force").map(|x| x == "1" || x.eq_ignore_ascii_case("true")).unwrap_or(false);
+    let limit = q.get("limit").and_then(|x| x.parse::<usize>().ok()).unwrap_or(12).clamp(1, 30);
     let (url, query, market, key) = news::build_params(&symbol, &market, &name).await;
-    if let Some(v) = st.store.get_json(&format!("n|{}", key), 600) {
-        return Json(v).into_response();
+    let ck = format!("n|{}", key);
+    if !force {
+        if let Some(v) = st.store.get_json(&ck, 600) {
+            return Json(v).into_response();
+        }
     }
-    let body = match st.http.get(&url).send().await {
-        Ok(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
-        _ => return Json(json!({"items": [], "query": query, "error": "news_fetch_failed"})).into_response(),
+    // cache เก่าไว้อ้างอิง ถ้ายิงต้นทางไม่สำเร็จ
+    let stale = st.store.get_json(&ck, 3600 * 24 * 30);
+    let body = {
+        let _permit = st.news_sem.acquire().await.ok();
+        let mut got: Option<String> = None;
+        for attempt in 0..2u8 {
+            let res = st.http.get(&url).send().await;
+            match res {
+                Ok(r) if r.status().is_success() => {
+                    got = Some(r.text().await.unwrap_or_default());
+                    break;
+                }
+                Ok(r) => {
+                    let sc = r.status().as_u16();
+                    if attempt == 0 && (sc == 429 || sc >= 500) {
+                        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+                        continue;
+                    }
+                    break;
+                }
+                Err(_) => {
+                    if attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        got
+    };
+    let body = match body {
+        Some(b) => b,
+        None => {
+            if let Some(v) = stale {
+                return Json(v).into_response();
+            }
+            return Json(json!({"items": [], "query": query, "error": "news_fetch_failed"})).into_response();
+        }
     };
     let kws = news::relevance_keywords(&symbol, &market, &name);
-    let out = news::parse_rss(&body, &query, 12, &kws);
+    let max_age = news::news_max_age_days(&market);
+    let out = news::parse_rss(&body, &query, limit, &kws, max_age, &symbol, &name);
     if out["items"].as_array().map(|a| !a.is_empty()).unwrap_or(false) {
-        st.store.set_json(&format!("n|{}", key), &out);
+        st.store.set_json(&ck, &out);
+    } else if let Some(v) = stale {
+        // หาข่าวใหม่ไม่เจอ (เช่น ข่าวเก่าเกินกำหนด) → ใช้ชุดเดิมแทนหน้าข่าวว่าง
+        return Json(v).into_response();
     }
     Json(out).into_response()
 }
@@ -131,6 +179,7 @@ async fn dashboard(State(st): State<AppState>) -> Response {
 async fn ai_one(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
     let provider = body.get("provider").and_then(|x| x.as_str()).unwrap_or("deepseek");
     let form = body.get("form").and_then(|x| x.as_str()).unwrap_or("summary");
+    let _permit = st.ai_sem.acquire().await.ok();
     let out = broker::ai_reason(&st, provider, form, &body).await;
     Json(out).into_response()
 }
@@ -141,19 +190,152 @@ async fn ai_test(State(st): State<AppState>, Json(body): Json<Value>) -> Respons
     Json(out).into_response()
 }
 
+// ---------- auth (accounts stored in SQLite) ----------
+fn bearer_token(headers: &axum::http::HeaderMap) -> String {
+    let h = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+    h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")).unwrap_or("").trim().to_string()
+}
+fn auth_uid(st: &AppState, headers: &axum::http::HeaderMap) -> i64 {
+    let tok = bearer_token(headers);
+    if tok.is_empty() { return 0; }
+    st.store.session_user(&tok).unwrap_or(0)
+}
+fn hash_pw(salt: &str, pw: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::digest(format!("{}:{}", salt, pw).as_bytes());
+    for _ in 0..20000 {
+        let mut d = Sha256::new();
+        d.update(&h);
+        d.update(salt.as_bytes());
+        h = d.finalize();
+    }
+    hex::encode(h)
+}
+fn new_token() -> String {
+    format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>())
+}
+fn new_salt() -> String {
+    format!("{:016x}", rand::random::<u64>())
+}
+async fn auth_register(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+    let username = body.get("username").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let password = body.get("password").and_then(|x| x.as_str()).unwrap_or("");
+    if username.len() < 3 || username.len() > 32 || !username.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-') {
+        return Json(json!({ "ok": false, "error": "invalid_username" })).into_response();
+    }
+    if password.len() < 4 {
+        return Json(json!({ "ok": false, "error": "weak_password" })).into_response();
+    }
+    if st.store.find_user(&username).is_some() {
+        return Json(json!({ "ok": false, "error": "username_taken" })).into_response();
+    }
+    let first = st.store.count_users() == 0;
+    let salt = new_salt();
+    let hash = hash_pw(&salt, password);
+    let uid = match st.store.create_user(&username, &hash, &salt) {
+        Ok(id) => id,
+        Err(e) => return Json(json!({ "ok": false, "error": format!("db: {}", e) })).into_response(),
+    };
+    match body.get("migrate") {
+        Some(v) if v.as_bool().unwrap_or(false) => {
+            if let Some(g) = body.get("guest") {
+                let p = json!({
+                    "assets": g.get("assets").cloned().unwrap_or(json!([])),
+                    "watchlist": g.get("watchlist").cloned().unwrap_or(json!([])),
+                    "cashWallets": g.get("cashWallets").cloned().unwrap_or(json!([])),
+                });
+                st.store.set_portfolio(uid, &p);
+            }
+        }
+        None => { if first { st.store.adopt_legacy(uid); } }
+        _ => {}
+    }
+    let tok = new_token();
+    let _ = st.store.create_session(uid, &tok);
+    Json(json!({ "ok": true, "token": tok, "user": { "id": uid, "username": username } })).into_response()
+}
+async fn auth_login(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+    let username = body.get("username").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let password = body.get("password").and_then(|x| x.as_str()).unwrap_or("");
+    let (uid, hash, salt) = match st.store.find_user(&username) {
+        Some(x) => x,
+        None => return Json(json!({ "ok": false, "error": "invalid_credentials" })).into_response(),
+    };
+    if hash_pw(&salt, password) != hash {
+        return Json(json!({ "ok": false, "error": "invalid_credentials" })).into_response();
+    }
+    let tok = new_token();
+    let _ = st.store.create_session(uid, &tok);
+    let uname = st.store.get_user(uid).map(|x| x.1).unwrap_or(username);
+    Json(json!({ "ok": true, "token": tok, "user": { "id": uid, "username": uname } })).into_response()
+}
+async fn auth_logout(State(st): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+    let tok = bearer_token(&headers);
+    if !tok.is_empty() { st.store.delete_session(&tok); }
+    Json(json!({ "ok": true })).into_response()
+}
+async fn auth_me(State(st): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+    let uid = auth_uid(&st, &headers);
+    if uid <= 0 { return (axum::http::StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response(); }
+    match st.store.get_user(uid) {
+        Some((id, username)) => Json(json!({ "ok": true, "user": { "id": id, "username": username } })).into_response(),
+        None => (axum::http::StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response(),
+    }
+}
+async fn auth_accounts(State(st): State<AppState>) -> Response {
+    let accs: Vec<Value> = st.store.list_users().into_iter().map(|u| json!({ "id": u.get("id"), "username": u.get("username") })).collect();
+    Json(json!({ "accounts": accs })).into_response()
+}
+async fn account_export(State(st): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+    let uid = auth_uid(&st, &headers);
+    if uid <= 0 { return (axum::http::StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response(); }
+    let user = st.store.get_user(uid).map(|(id, u)| json!({ "id": id, "username": u })).unwrap_or(json!({ "id": uid }));
+    Json(json!({
+        "ok": true,
+        "account": user,
+        "exported_at": chrono::Utc::now().timestamp(),
+        "portfolio": st.store.get_portfolio(uid),
+        "ledger": st.store.list_ledger(uid, 100000),
+        "history": st.store.list_history(uid, 100000),
+        "analytics": st.store.list_all_analysis(uid),
+    })).into_response()
+}
+
+// ---------- portfolio history ----------
+async fn history_get(State(st): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+    let uid = auth_uid(&st, &headers);
+    let key = if uid > 0 { uid } else { 0 };
+    Json(json!({ "snapshots": st.store.list_history(key, 5000) })).into_response()
+}
+async fn history_post(State(st): State<AppState>, headers: axum::http::HeaderMap, Json(body): Json<Value>) -> Response {
+    let uid = auth_uid(&st, &headers);
+    let key = if uid > 0 { uid } else { 0 };
+    let value = body.get("value").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let cost = body.get("cost").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let cash = body.get("cash").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let realized = body.get("realized").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let day = body.get("day").and_then(|x| x.as_str()).map(|x| x.to_string())
+        .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+    st.store.upsert_history(key, &day, value, cost, cash, realized);
+    Json(json!({ "ok": true, "day": day })).into_response()
+}
+
 // ---------- portfolio ----------
-async fn portfolio_get(State(st): State<AppState>) -> Response {
-    match st.store.get_portfolio() {
+async fn portfolio_get(State(st): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+    let uid = auth_uid(&st, &headers);
+    match st.store.get_portfolio(uid) {
         Some(p) => Json(p).into_response(),
         None => Json(json!({ "assets": [], "watchlist": [] })).into_response(),
     }
 }
-async fn portfolio_post(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
-    st.store.set_portfolio(&body);
+async fn portfolio_post(State(st): State<AppState>, headers: axum::http::HeaderMap, Json(body): Json<Value>) -> Response {
+    let uid = auth_uid(&st, &headers);
+    st.store.set_portfolio(uid, &body);
     Json(json!({ "ok": true })).into_response()
 }
 // ---------- analysis ----------
-async fn analysis_post(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn analysis_post(State(st): State<AppState>, headers: axum::http::HeaderMap, Json(body): Json<Value>) -> Response {
+    let uid = auth_uid(&st, &headers);
     let symbol = body.get("symbol").and_then(|x| x.as_str()).unwrap_or("");
     let market = body.get("market").and_then(|x| x.as_str()).unwrap_or("US");
     let kind = body.get("kind").and_then(|x| x.as_str()).unwrap_or("summary");
@@ -161,7 +343,7 @@ async fn analysis_post(State(st): State<AppState>, Json(body): Json<Value>) -> R
     if symbol.is_empty() {
         return Json(api_err("symbol required")).into_response();
     }
-    match st.store.push_analysis(symbol, market, kind, &payload) {
+    match st.store.push_analysis(uid, symbol, market, kind, &payload) {
         Ok(id) => Json(json!({ "ok": true, "id": id })).into_response(),
         Err(e) => Json(api_err(format!("db: {}", e))).into_response(),
     }
@@ -171,19 +353,22 @@ async fn fundctx_ep(State(st): State<AppState>, Path(symbol): Path<String>) -> R
     Json(out).into_response()
 }
 
-async fn analysis_delete(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
-    match st.store.delete_analysis(id) {
+async fn analysis_delete(State(st): State<AppState>, headers: axum::http::HeaderMap, Path(id): Path<i64>) -> Response {
+    let uid = auth_uid(&st, &headers);
+    match st.store.delete_analysis(uid, id) {
         Ok(_) => Json(json!({"ok": true})).into_response(),
         Err(e) => Json(api_err(format!("db: {}", e))).into_response(),
     }
 }
 
 // ---------- ledger (cash flow history) ----------
-async fn ledger_get(State(st): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn ledger_get(State(st): State<AppState>, headers: axum::http::HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    let uid = auth_uid(&st, &headers);
     let limit = q.get("limit").and_then(|x| x.parse::<i64>().ok()).unwrap_or(100).clamp(1, 500);
-    Json(st.store.list_ledger(limit)).into_response()
+    Json(st.store.list_ledger(uid, limit)).into_response()
 }
-async fn ledger_post(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn ledger_post(State(st): State<AppState>, headers: axum::http::HeaderMap, Json(body): Json<Value>) -> Response {
+    let uid = auth_uid(&st, &headers);
     let kind = body.get("kind").and_then(|x| x.as_str()).unwrap_or("other");
     let symbol = body.get("symbol").and_then(|x| x.as_str());
     let market = body.get("market").and_then(|x| x.as_str());
@@ -196,38 +381,44 @@ async fn ledger_post(State(st): State<AppState>, Json(body): Json<Value>) -> Res
     let meta = body.get("meta");
     // กันบันทึกซ้ำรายการเดิม (เช่น รับปันผลซ้ำ)
     if let Some(r) = ref_s {
-        let exists = st.store.list_ledger(500).iter().any(|x| x.get("ref").and_then(|v| v.as_str()) == Some(r));
+        let exists = st.store.list_ledger(uid, 500).iter().any(|x| x.get("ref").and_then(|v| v.as_str()) == Some(r));
         if exists { return Json(json!({"ok": false, "error": "already_recorded"})).into_response(); }
     }
-    match st.store.push_ledger(kind, symbol, market, ccy, amount, amount_thb, wallet_id, ref_s, note, meta) {
+    match st.store.push_ledger(uid, kind, symbol, market, ccy, amount, amount_thb, wallet_id, ref_s, note, meta) {
         Ok(id) => Json(json!({"ok": true, "id": id})).into_response(),
         Err(e) => Json(api_err(format!("db: {}", e))).into_response(),
     }
 }
-async fn ledger_delete(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
-    match st.store.delete_ledger(id) {
+async fn ledger_delete(State(st): State<AppState>, headers: axum::http::HeaderMap, Path(id): Path<i64>) -> Response {
+    let uid = auth_uid(&st, &headers);
+    match st.store.delete_ledger(uid, id) {
         Ok(_) => Json(json!({"ok": true})).into_response(),
         Err(e) => Json(api_err(format!("db: {}", e))).into_response(),
     }
 }
 
-async fn analysis_get(State(st): State<AppState>) -> Response {
-    Json(st.store.list_analysis("ALL", "ALL", None, 200)).into_response()
+async fn analysis_get(State(st): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+    let uid = auth_uid(&st, &headers);
+    Json(st.store.list_all_analysis(uid)).into_response()
 }
 async fn analysis_by_symbol(
     State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
     axum::extract::Path((symbol, market)): axum::extract::Path<(String, String)>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
+    let uid = auth_uid(&st, &headers);
     let kind = q.get("kind").map(|x| x.as_str());
     let limit = q.get("limit").and_then(|x| x.parse::<i64>().ok()).unwrap_or(50);
-    Json(st.store.list_analysis(&symbol, &market, kind, limit)).into_response()
+    Json(st.store.list_analysis(uid, &symbol, &market, kind, limit)).into_response()
 }
-async fn analysis_latest_get(State(st): State<AppState>) -> Response {
-    Json(st.store.latest_summaries(50)).into_response()
+async fn analysis_latest_get(State(st): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+    let uid = auth_uid(&st, &headers);
+    Json(st.store.latest_summaries(uid, 50)).into_response()
 }
 // ---------- summary (portfolio-wide, via server-side AI) ----------
-async fn summary_post(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn summary_post(State(st): State<AppState>, headers: axum::http::HeaderMap, Json(body): Json<Value>) -> Response {
+    let uid = auth_uid(&st, &headers);
     let prompt = body.get("prompt").and_then(|x| x.as_str()).unwrap_or("");
     let provider = body.get("provider").and_then(|x| x.as_str()).unwrap_or("deepseek");
     if prompt.is_empty() {
@@ -236,12 +427,13 @@ async fn summary_post(State(st): State<AppState>, Json(body): Json<Value>) -> Re
     let out = broker::ai_reason(&st, provider, "summary", &body).await;
     let ok = out.get("error").is_none();
     if ok {
-        let _ = st.store.push_analysis("ALL", "ALL", "portfolio_summary", &out);
+        let _ = st.store.push_analysis(uid, "ALL", "ALL", "portfolio_summary", &out);
     }
     Json(out).into_response()
 }
-async fn summary_latest_get(State(st): State<AppState>) -> Response {
-    Json(st.store.list_analysis("ALL", "ALL", Some("portfolio_summary"), 20)).into_response()
+async fn summary_latest_get(State(st): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+    let uid = auth_uid(&st, &headers);
+    Json(st.store.list_analysis(uid, "ALL", "ALL", Some("portfolio_summary"), 20)).into_response()
 }
 
 // ---------- dividends ----------
@@ -493,11 +685,24 @@ pub fn build_app(secret: Option<String>) -> Router {
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .expect("build client");
-    let state = AppState { store: std::sync::Arc::new(store), secret, http };
+    let state = AppState {
+        store: std::sync::Arc::new(store),
+        secret,
+        http,
+        news_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(3)),
+        ai_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+    };
     let web_root = std::env::var("AINS_WEB").unwrap_or_else(|_| "web".into());
 
     let api = Router::new()
         .route("/api/health", get(health))
+        .route("/api/auth/register", post(auth_register))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
+        .route("/api/auth/me", get(auth_me))
+        .route("/api/auth/accounts", get(auth_accounts))
+        .route("/api/account/export", get(account_export))
+        .route("/api/history", get(history_get).post(history_post))
         .route("/api/quote", get(quote))
         .route("/api/news", get(news_ep))
         .route("/api/search", get(search_ep))

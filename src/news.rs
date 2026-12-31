@@ -111,14 +111,116 @@ fn kw_hit(lower: &str, kw: &str) -> bool {
         .any(|w| w == kw)
 }
 
-/// ดึง Google News RSS
+/// ชื่อบริษัทภาษาอังกฤษของ ticker ต่างประเทศ/หุ้นแม่ DR ที่พบบ่อย (ใช้ทำ query ให้ตรงเรื่อง)
+const US_NAMES: &[(&str, &str)] = &[
+    ("NVDA", "Nvidia"),
+    ("AMD", "AMD"),
+    ("SONY", "Sony"),
+    ("AAPL", "Apple"),
+    ("MSFT", "Microsoft"),
+    ("GOOGL", "Alphabet"),
+    ("AMZN", "Amazon"),
+    ("META", "Meta Platforms"),
+    ("TSLA", "Tesla"),
+    ("AVGO", "Broadcom"),
+    ("TSM", "TSMC"),
+    ("PLTR", "Palantir"),
+    ("COIN", "Coinbase"),
+    ("MSTR", "Strategy"),
+    ("SNDK", "SanDisk"),
+    ("RKLB", "Rocket Lab"),
+    ("NTDOY", "Nintendo"),
+    ("NFLX", "Netflix"),
+    ("INTC", "Intel"),
+    ("QCOM", "Qualcomm"),
+    ("MU", "Micron"),
+    ("ORCL", "Oracle"),
+    ("CRM", "Salesforce"),
+    ("UBER", "Uber"),
+    ("BABA", "Alibaba"),
+    ("JPM", "JPMorgan"),
+    ("V", "Visa"),
+    ("WMT", "Walmart"),
+    ("LLY", "Eli Lilly"),
+    ("UNH", "UnitedHealth"),
+    ("XOM", "Exxon Mobil"),
+    ("SPY", "S&P 500"),
+    ("QQQ", "Nasdaq 100"),
+    ("VOO", "S&P 500 ETF"),
+    ("SCHD", "Schwab US Dividend"),
+    ("SMCI", "Super Micro"),
+    ("ARM", "Arm Holdings"),
+    ("MRVL", "Marvell"),
+    ("SNOW", "Snowflake"),
+    ("SHOP", "Shopify"),
+    ("DIS", "Disney"),
+    ("KO", "Coca-Cola"),
+    ("PEP", "PepsiCo"),
+    ("NKE", "Nike"),
+];
+
+fn strip_mkt_suffix(sym: &str) -> String {
+    let s = sym.trim().to_uppercase();
+    s.trim_end_matches(".BK")
+        .trim_end_matches(".US")
+        .trim_end_matches(".JK")
+        .trim_end_matches(".HK")
+        .trim_end_matches(".SS")
+        .to_string()
+}
+
+/// ตรวจว่าเป็น DR ไทย (ticker ลงท้าย 80/19 ฯลฯ หรือชื่อขึ้นต้น DR / มี #KTB) → คืน (ticker แม่, คำค้น)
+fn dr_query(symbol: &str, name: &str) -> Option<(String, String)> {
+    let s = strip_mkt_suffix(symbol);
+    let digits = s.chars().rev().take_while(|c| c.is_ascii_digit()).count();
+    let base = if digits >= 2 { &s[..s.len() - digits] } else { "" };
+    let nm = name.trim();
+    let nm_up = nm.to_uppercase();
+    let looks_dr = symbol.to_uppercase().ends_with(".BK")
+        && digits >= 2
+        && base.len() >= 2
+        && base.chars().all(|c| c.is_ascii_alphabetic())
+        || nm_up.starts_with("DR ")
+        || nm_up.starts_with("DR.")
+        || nm_up.contains('#');
+    if !looks_dr {
+        return None;
+    }
+    let core = if digits >= 2 && base.len() >= 2 && base.chars().all(|c| c.is_ascii_alphabetic()) {
+        base.to_string()
+    } else {
+        // ชื่อแบบ "DR SNDK#KTB" → SNDK
+        let t = nm_up
+            .trim_start_matches("DR ")
+            .trim_start_matches("DR.")
+            .trim()
+            .to_string();
+        let t = t.split('#').next().unwrap_or("").split_whitespace().next().unwrap_or("").to_string();
+        if t.is_empty() { return None; }
+        t
+    };
+    let known = US_NAMES
+        .iter()
+        .find(|(k, _)| *k == core)
+        .map(|(_, v)| v.to_string());
+    let term = known.unwrap_or_else(|| core.clone());
+    Some((core, term))
+}
+
+/// อายุข่าวสูงสุดที่ยอมรับ (วัน) — ทอง 3 วัน, อื่น ๆ 7 วัน
+pub fn news_max_age_days(market: &str) -> i64 {
+    if market.trim().eq_ignore_ascii_case("GOLD") { 3 } else { 7 }
+}
+
+/// ดึง Google News RSS — เติม when:Nd + แปลง DR ไทยเป็นหุ้นแม่ภาษาอังกฤษ + ใส่บริบทการเงิน
 pub async fn build_params(symbol: &str, market: &str, name: &str) -> (String, String, String, String) {
     let m = market.trim().to_uppercase();
     let sym = symbol.trim().to_uppercase();
     let nm = name.trim();
+    let mut use_th_locale = m == "TH";
     let q: String;
     if m == "GOLD" {
-        q = "gold price XAU".into();
+        q = "gold price XAU when:3d".into();
     } else if m == "CRYPTO" {
         let base = crypto_base(&sym);
         let kws = relevance_keywords(&sym, &m, nm);
@@ -128,13 +230,32 @@ pub async fn build_params(symbol: &str, market: &str, name: &str) -> (String, St
             .cloned()
             .or_else(|| kws.first().cloned())
             .unwrap_or_else(|| base.to_lowercase());
-        q = format!("\"{}\"", main);
+        q = format!("\"{}\" when:7d", main);
     } else if m == "TH" {
-        q = format!("{} หุ้น", if nm.is_empty() { sym.as_str() } else { nm });
+        if let Some((core, term)) = dr_query(&sym, nm) {
+            // DR ไทย → ค้นหุ้นแม่ภาษาอังกฤษในหมวดหุ้นต่างประเทศ
+            use_th_locale = false;
+            let tail = if term != core { format!("\"{}\" OR \"{}\"", term, core) } else { format!("\"{}\"", core) };
+            q = format!("{} (stock OR earnings OR price) when:7d", tail);
+        } else {
+            let label = if nm.is_empty() { sym.clone() } else { nm.to_string() };
+            q = format!("\"{}\" หุ้น when:7d", label);
+        }
     } else {
-        q = format!("{} stock", if nm.is_empty() { sym.as_str() } else { nm });
+        let core = strip_mkt_suffix(&sym);
+        let name_term = if !nm.is_empty() && nm.to_uppercase() != sym {
+            nm.to_string()
+        } else {
+            US_NAMES
+                .iter()
+                .find(|(k, _)| *k == core)
+                .map(|(_, v)| v.to_string())
+                .unwrap_or_else(|| core.clone())
+        };
+        let tail = if name_term != core { format!("\"{}\" OR \"{}\"", name_term, core) } else { format!("\"{}\"", core) };
+        q = format!("{} (stock OR earnings OR price) when:7d", tail);
     }
-    let (hl, gl, ceid) = if m == "TH" { ("th", "TH", "TH:th") } else { ("en-US", "US", "US:en") };
+    let (hl, gl, ceid) = if use_th_locale { ("th", "TH", "TH:th") } else { ("en-US", "US", "US:en") };
     (
         format!(
             "https://news.google.com/rss/search?q={}&hl={}&gl={}&ceid={}",
@@ -190,25 +311,89 @@ fn is_junk_title(lower: &str) -> bool {
         || lower.contains("crypto prediction")
 }
 
-pub fn parse_rss(xml: &str, query: &str, limit: usize, keywords: &[String]) -> Value {
+const MAJOR_SOURCES: &[&str] = &[
+    "reuters", "bloomberg", "cnbc", "financial times", "ft.com", "wall street journal", "wsj",
+    "barron", "marketwatch", "investing.com", "the economist", "nikkei", "yahoo finance",
+    "coindesk", "cointelegraph", "the block", "decrypt", "benzinga", "seeking alpha",
+    "motley fool", "business insider", "fortune", "forbes", "axios", "the verge", "techcrunch",
+    "thansettakij", "kaohoon", "prachachat", "efinancethai", "hoonmail", "bangkok post",
+    "the nation", "thairath", "money and banking", "การเงินธนาคาร", "ประชาชาติ", "ทันหุ้น",
+    "กรุงเทพธุรกิจ", "ผู้จัดการ", "มติชน", "ฐานเศรษฐกิจ",
+];
+
+const IMPORTANT_WORDS: &[&str] = &[
+    "earnings", "results", "revenue", "profit", "guidance", "dividend", "buyback", "acquisition",
+    "acquire", "merger", "deal", "partnership", "lawsuit", "investigation", "fine", "ceo", "cfo",
+    "resign", "layoff", "strike", "recall", "approval", "fda", "launch", "price target", "upgrade",
+    "downgrade", "analyst", "cuts", "hike", "etf", "hack", "exploit", "bankrupt", "halving",
+    "งบ", "กำไร", "ขาดทุน", "ปันผล", "ควบรวม", "เข้าซื้อ", "ลงทุน", "ราคาเป้าหมาย", "ฟ้อง", "ปรับเพิ่ม",
+    "ปรับลด", "หุ้น", "ตลาด", "รายได้", "คำสั่งซื้อ", "نتاج", "ผลประกอบการ", "ประชุม", "นักวิเคราะห์",
+];
+
+/// ให้คะแนนความสำคัญข่าวแบบ heuristic ก่อนส่ง AI
+fn news_score(title: &str, source: &str, ts: i64, now: i64, sym_hint: &str, name_hint: &str) -> f64 {
+    let lower = title.to_lowercase();
+    let src = source.to_lowercase();
+    let mut score = 0.0f64;
+    if ts > 0 {
+        let age_h = ((now - ts).max(0) as f64) / 3600.0;
+        if age_h <= 24.0 { score += 3.0; }
+        else if age_h <= 72.0 { score += 1.5; }
+        else if age_h <= 168.0 { score += 0.5; }
+    }
+    let sym = sym_hint.trim().to_lowercase();
+    if !sym.is_empty() {
+        let base = strip_mkt_suffix(&sym).to_lowercase();
+        for t in [sym.as_str(), base.as_str()] {
+            if t.len() >= 2 && kw_hit(&lower, t) {
+                score += 2.0;
+                if lower.starts_with(t) { score += 0.5; }
+                break;
+            }
+        }
+    }
+    let mut nm_added = false;
+    for w in name_hint.trim().to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()) {
+        if w.len() >= 4 && kw_hit(&lower, w) {
+            score += 1.5;
+            nm_added = true;
+            break;
+        }
+    }
+    let _ = nm_added;
+    if MAJOR_SOURCES.iter().any(|m| src.contains(m)) { score += 2.0; }
+    if IMPORTANT_WORDS.iter().any(|w| lower.contains(w)) { score += 1.0; }
+    score
+}
+
+pub fn parse_rss(
+    xml: &str,
+    query: &str,
+    limit: usize,
+    keywords: &[String],
+    max_age_days: i64,
+    symbol: &str,
+    name: &str,
+) -> Value {
     let mut reader = Reader::from_str(xml);
     reader.trim_text(false);
-    let mut items: Vec<Value> = Vec::new();
-    let mut fallback: Vec<Value> = Vec::new();
+    let mut cands: Vec<(f64, Value)> = Vec::new();
     let mut seen_titles: Vec<Vec<String>> = Vec::new();
     let mut cur: Option<Value> = None;
     let mut in_item = false;
     let mut buf = Vec::new();
     let mut cur_field = String::new();
+    let now = chrono::Utc::now().timestamp();
+    let cutoff = if max_age_days > 0 { now - max_age_days * 86400 } else { 0 };
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                if name == "item" {
+                let name_ev = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                if name_ev == "item" {
                     in_item = true;
                     cur = Some(json!({}));
                 } else if in_item {
-                    cur_field = name;
+                    cur_field = name_ev;
                 }
             }
             Ok(Event::Text(t)) => {
@@ -232,8 +417,8 @@ pub fn parse_rss(xml: &str, query: &str, limit: usize, keywords: &[String]) -> V
                 }
             }
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                if name == "item" {
+                let name_ev = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                if name_ev == "item" {
                     if let Some(obj) = cur.take() {
                         let src0 = strip_html(&xml_default(&obj, "source_raw"));
                         let src = if !src0.is_empty() { src0 } else { extract_source(&xml_default(&obj, "desc_raw")) };
@@ -252,22 +437,21 @@ pub fn parse_rss(xml: &str, query: &str, limit: usize, keywords: &[String]) -> V
                         if !title.is_empty() {
                             let lower = title.to_lowercase();
                             let junk = is_junk_title(&lower);
-                            let item = json!({
-                                "title": title,
-                                "link": xml_default(&obj, "link"),
-                                "source": src,
-                                "published": xml_default(&obj, "published"),
-                                "ts": ts,
-                                "snippet": desc.chars().take(400).collect::<String>(),
-                            });
-                            if !junk && !is_dup_title(&title, &seen_titles) {
-                                let hit = keywords.is_empty() || keywords.iter().any(|k| kw_hit(&lower, k));
+                            // กรองอายุข่าว (กันข่าวเก่าหลายเดือนหลุดเข้ามาเป็นข่าววันนี้)
+                            let too_old = ts > 0 && cutoff > 0 && ts < cutoff;
+                            if !junk && !too_old && !is_dup_title(&title, &seen_titles) {
                                 seen_titles.push(title_tokens(&lower));
-                                if hit {
-                                    items.push(item);
-                                } else if fallback.len() < limit && keywords.is_empty() == false {
-                                    fallback.push(item);
-                                }
+                                let sc = news_score(&title, &src, ts, now, symbol, name);
+                                let item = json!({
+                                    "title": title,
+                                    "link": xml_default(&obj, "link"),
+                                    "source": src,
+                                    "published": xml_default(&obj, "published"),
+                                    "ts": ts,
+                                    "snippet": desc.chars().take(400).collect::<String>(),
+                                    "_score": sc,
+                                });
+                                cands.push((sc, item));
                             }
                         }
                     }
@@ -280,8 +464,24 @@ pub fn parse_rss(xml: &str, query: &str, limit: usize, keywords: &[String]) -> V
             _ => {}
         }
         buf.clear();
-        if items.len() >= limit {
-            break;
+    }
+    // เรียงตามคะแนนความสำคัญ (สดใหม่ + ตรงตัวสินทรัพย์ + สำนักข่าวหลัก + คำสำคัญ), เสมอด้วยเวลาใหม่สุด
+    cands.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| {
+            let ta = a.1.get("ts").and_then(|x| x.as_i64()).unwrap_or(0);
+            let tb = b.1.get("ts").and_then(|x| x.as_i64()).unwrap_or(0);
+            tb.cmp(&ta)
+        })
+    });
+    let mut items: Vec<Value> = Vec::new();
+    let mut fallback: Vec<Value> = Vec::new();
+    for (_, item) in cands {
+        let title = item.get("title").and_then(|x| x.as_str()).unwrap_or("").to_lowercase();
+        let hit = keywords.is_empty() || keywords.iter().any(|k| kw_hit(&title, k));
+        if hit {
+            if items.len() < limit { items.push(item); }
+        } else if fallback.len() < limit {
+            fallback.push(item);
         }
     }
     // ถ้ากรองคำหลักแล้วเหลือน้อยเกินไป (ไม่ถึง 4) → เติมข่าวที่ถูกคัดออกมาแทน
@@ -293,7 +493,10 @@ pub fn parse_rss(xml: &str, query: &str, limit: usize, keywords: &[String]) -> V
             items.push(it);
         }
     }
-    json!({ "items": items, "query": query, "ts": chrono::Utc::now().timestamp() })
+    for it in items.iter_mut() {
+        if let Some(o) = it.as_object_mut() { o.remove("_score"); }
+    }
+    json!({ "items": items, "query": query, "ts": now })
 }
 
 fn xml_default(v: &Value, k: &str) -> String {
