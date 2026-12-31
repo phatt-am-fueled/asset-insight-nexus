@@ -2745,6 +2745,19 @@ a .d-banner-acts .d-trade-btn,.d-banner-acts .d-trade-btn{display:inline-flex;al
 .pf-wt{font-weight:800;color:#C9B8FF;font-style:normal}
 @media(max-width:640px){.pf-title{gap:3px}.pf-title .atype,.pf-title .asig,.pf-title .adiv{font-size:8.5px;padding:1px 5px}.asig{padding-left:5px}}
 .pf-row-rich .pf-name small .pf-wt{font-size:11.5px;line-height:1.45;font-weight:800;color:#C9B8FF;white-space:nowrap}
+
+/* ================= v92: asset row typography + tag color coding refinements ================= */
+.pf-row-rich .pf-name small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.pf-row-rich .pf-name small .pf-wt{font-size:12px;font-weight:700;color:#94a3b8;letter-spacing:0;white-space:nowrap}
+.pf-price small.na-chg{color:#64748b !important;font-weight:700}
+.atype-stock,.atype-dr{color:#7dd3fc;border-color:rgba(125,211,252,.45);background:rgba(125,211,252,.15)}
+.atype-fund{color:#c4b5fd;border-color:rgba(196,181,253,.45);background:rgba(196,181,253,.15)}
+.atype-crypto{color:#fbbf24;border-color:rgba(251,191,36,.45);background:rgba(251,191,36,.15)}
+.atype-gold{color:#fde047;border-color:rgba(253,224,71,.45);background:rgba(253,224,71,.15)}
+.adiv{color:#34d399;border-color:rgba(52,211,153,.45);background:rgba(52,211,153,.15)}
+.wz-banner p{color:#94a3b8}
+.wz-banner h2 span{color:#94a3b8}
+@media(max-width:640px){.pf-row-rich .pf-name small{white-space:nowrap}}
 </style>
 </head>
 <body>
@@ -4012,7 +4025,7 @@ function assetRowSub(item, withWeight) {
     const total = portfolioTotalTHB();
     if (v != null && total > 0) {
       const w = v / total * 100;
-      s += ' · <span class="pf-wt">' + (w > 0 && w < 0.1 ? "&lt;0.1" : fmtNum(w, 1)) + "% " + esc(T("ของพอร์ต")) + '</span>';
+      s += ' <span class="pf-wt">· ' + (w > 0 && w < 0.1 ? "&lt;0.1" : fmtNum(w, 1)) + "% " + esc(T("ของพอร์ต")) + '</span>';
     }
   }
   return s;
@@ -4759,7 +4772,7 @@ function pfRow(a) {
     avatarHTML(a, "pf-ava") +
     '<div class="pf-name"><div class="pf-title"><b>' + esc(a.name || a.symbol) + '</b>' + assetTagHTML(a) + aiSignalTagHTML(a) + dividendTagHTML(a) + '</div><small>' + assetRowSub(a, true) + (a.manualOnly ? T(" <i class=\"mini-tag\">ราคาเอง</i>") : '') + (!hasPrice ? T(" <i class=\"mini-tag na-tag\">รอราคา</i>") : '') + '</small></div>' +
     '<div class="pf-price">' + (hasPrice
-      ? '<b class="num">' + displayPrice(a) + '</b><small class="' + pctCls(chg) + '">' + (chg == null ? "—" : (chg >= 0 ? "▲ " : "▼ ") + pct(chg) + T(" วันนี้")) + '</small>'
+      ? '<b class="num">' + displayPrice(a) + '</b><small class="' + (chg == null ? "na-chg" : pctCls(chg)) + '">' + (chg == null ? (a.market === "FUND" ? "NAV" : "—") : (chg >= 0 ? "▲ " : "▼ ") + pct(chg) + T(" วันนี้")) + '</small>'
       : T("<b class=\"na\">—</b><small class=\"na-sub\">รอราคา</small>")) + '</div>' +
     '<div class="pf-money-wrap"><b class="pf-money num ' + (v == null ? "flat" : mc) + T("\" title=\"มูลค่าปัจจุบันเทียบทุน ") + (mc === "up" ? T("กำไร") : mc === "down" ? T("ขาดทุน") : T("เท่าทุน")) + '">' + (v == null ? "—" : fmtTHB(v)) + '</b><small class="' + ((v == null || !cost) ? "na-sub" : pnlCls) + '">' + (v == null ? (cost ? T("รอราคาเพื่อคำนวณ P&L") : T("ยังไม่ระบุต้นทุน")) : (!cost ? T("ยังไม่ระบุต้นทุน") : fmtPnl(pnl) + (pnlPct != null ? '<span class="pnl-sep"> · </span><span class="pnl-pct">' + pct(pnlPct) + '</span>' : ""))) + '</small></div>' +
     '<div class="pf-spark"><canvas data-spark="' + esc(a.market + "|" + a.symbol + "|tf|15d") + '"></canvas></div>' +
@@ -4804,7 +4817,7 @@ function wlRow(w) {
     avatarHTML(w, "pf-ava") +
     '<div class="pf-name"><div class="pf-title"><b>' + esc(w.name || w.symbol) + '</b>' + assetTagHTML(w) + aiSignalTagHTML(w) + dividendTagHTML(w) + '</div><small>' + assetRowSub(w, false) + '</small></div>' +
     (priceOf(w) != null
-      ? '<div class="pf-price"><b class="num">' + displayPrice(w) + '</b><small class="' + pctCls(chg) + '">' + (chg == null ? "—" : (chg >= 0 ? "▲ " : "▼ ") + pct(chg) + T(" วันนี้")) + '</small></div>'
+      ? '<div class="pf-price"><b class="num">' + displayPrice(w) + '</b><small class="' + (chg == null ? "na-chg" : pctCls(chg)) + '">' + (chg == null ? (w.market === "FUND" ? "NAV" : "—") : (chg >= 0 ? "▲ " : "▼ ") + pct(chg) + T(" วันนี้")) + '</small></div>'
       : T("<div class=\"pf-price\"><b class=\"na\">—</b><small class=\"na-sub\">รอราคา</small></div>")) +
     '<div class="pf-money-wrap pf-d15-wrap"><b class="pf-d15 num ' + d15.cls + '" data-chg15="' + esc(d15.key) + '">' + d15.txt + T("</b><small>ราคา 15 วัน</small></div>") +
     '<div class="pf-spark"><canvas data-spark="' + esc(w.market + "|" + w.symbol + "|tf|15d") + '"></canvas></div>' +
