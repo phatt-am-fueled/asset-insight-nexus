@@ -479,10 +479,36 @@ pub async fn call_chat_messages(st: &AppState, base: &str, key: &str, model: &st
         "temperature": temperature,
         "max_tokens": max_tokens,
     });
-    let mut req = st.http.post(&url).header("Content-Type", "application/json");
-    if !key.is_empty() { req = req.header("Authorization", format!("Bearer {}", key)); }
-    match req.body(body.to_string()).send().await {
-        Ok(r) if r.status().is_success() => {
+    let payload = body.to_string();
+    // ยิงซ้ำ 1 ครั้งเมื่อโดน 429/5xx หรือ network error (พร้อมรอแบบ backoff)
+    let mut last: Option<reqwest::Response> = None;
+    let mut last_err: Option<reqwest::Error> = None;
+    for attempt in 0..3u8 {
+        let mut req = st.http.post(&url).header("Content-Type", "application/json");
+        if !key.is_empty() { req = req.header("Authorization", format!("Bearer {}", key)); }
+        match req.body(payload.clone()).send().await {
+            Ok(r) => {
+                let sc = r.status().as_u16();
+                if (sc == 429 || sc >= 500) && attempt < 2 {
+                    last = Some(r);
+                    tokio::time::sleep(std::time::Duration::from_millis(if attempt == 0 { 900 } else { 2000 })).await;
+                    continue;
+                }
+                last = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(if attempt == 0 { 700 } else { 1600 })).await;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    match last {
+        Some(r) if r.status().is_success() => {
             match r.json::<Value>().await {
                 Ok(j) => {
                     let msg = j.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("message"));
@@ -517,12 +543,12 @@ pub async fn call_chat_messages(st: &AppState, base: &str, key: &str, model: &st
                 Err(e) => json!({ "error": format!("bad ai response: {}", e) }),
             }
         }
-        Ok(r) => {
+        Some(r) => {
             let status = r.status().as_u16();
             let txt = r.text().await.unwrap_or_default();
             json!({ "error": format!("AI HTTP {} {}", status, txt.chars().take(160).collect::<String>()) })
         }
-        Err(e) => json!({ "error": format!("ai fetch: {}", e) }),
+        None => json!({ "error": format!("ai fetch: {}", last_err.map(|e| e.to_string()).unwrap_or_default()) }),
     }
 }
 

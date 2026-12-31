@@ -21,3 +21,4 @@ services:
 
 volumes:
   ain-data:
+    name: ain-data
