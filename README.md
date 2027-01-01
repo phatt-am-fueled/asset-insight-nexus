@@ -1,4 +1,4 @@
-# Asset Insight Nexus ✦ v1.0.0
+# Asset Insight Nexus ✦ v1.1.0
 
 A personal investment portfolio dashboard — **Rust backend (axum) + SQLite in Docker**, with a single-file frontend (`web/index.html`) in a dark anime theme. The UI is **bilingual EN/TH** (English by default — switch with the **TH / EN** button in the top-right toolbar; the choice is saved in `localStorage`).
 
