@@ -13,32 +13,6 @@ A personal investment portfolio dashboard — **Rust backend (axum) + SQLite in 
 - **Settings** — AI provider (DeepSeek / OpenRouter / OpenCode / Ollama) stored per account in the browser; per-account JSON export (`GET /api/account/export`)
 - Chart with EMA/SMA, RSI, support/resistance and average cost overlay; indicators panel; dividend forecast & AI dividend finder
 
-## Screenshots
-
-### Portfolio overview · Add asset · Asset detail + linked AI chat
-
-| Portfolio overview                                                | Add asset (search & add)                        | Asset detail + linked AI chat                         |
-| ----------------------------------------------------------------- | ----------------------------------------------- | ----------------------------------------------------- |
-| ![Portfolio overview](docs/screenshots/01-portfolio-overview.jpg) | ![Add asset](docs/screenshots/02-add-asset.jpg) | ![Asset detail](docs/screenshots/03-asset-detail.jpg) |
-
-### Latest news · Cash & wallets + dividend calendar · Month view
-
-| Latest news                                  | Cash & Wallets + Dividends calendar                                              | Dividends — month view                                           |
-| -------------------------------------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| ![Latest news](docs/screenshots/04-news.jpg) | ![Cash & wallets and dividends calendar](docs/screenshots/05-cash-dividends.jpg) | ![Dividends month view](docs/screenshots/06-dividends-month.jpg) |
-
-### AI chat · Menu & Tools · Portfolio history detail
-
-| AI chat (Nex AI)                            | Menu & Tools                                        | Portfolio history detail (vs inflation, linked chat)            |
-| ------------------------------------------- | --------------------------------------------------- | --------------------------------------------------------------- |
-| ![AI chat](docs/screenshots/07-ai-chat.jpg) | ![Menu & Tools](docs/screenshots/08-menu-tools.jpg) | ![Portfolio history](docs/screenshots/09-portfolio-history.jpg) |
-
-### Settings · Language switch · Guest mode
-
-| Settings                                      | Language switch (TH / EN)                               | Guest mode (no account)                           |
-| --------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------- |
-| ![Settings](docs/screenshots/10-settings.jpg) | ![Language switch](docs/screenshots/11-language-th.jpg) | ![Guest mode](docs/screenshots/12-guest-mode.jpg) |
-
 ## Run with Docker (recommended)
 
 ```sh
@@ -70,3 +44,41 @@ cargo test --release
 | `AINS_WEB`                                       | `web`                   | Static files folder                                                                   |
 | `AINS_DATA`                                      | `data/ain.db`           | SQLite database file                                                                  |
 | `AINS_AI_BASE` / `AINS_AI_KEY` / `AINS_AI_MODEL` | —                       | Server-side AI provider (optional — users can also configure it in the Settings page) |
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/01-portfolio-overview.jpg" alt="Portfolio overview" width="92%">
+  <br><sub><b>Portfolio overview</b> — live prices, asset type tags, AI signal, portfolio weight</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/03-asset-detail.jpg" alt="Asset detail + Nex AI" width="49%">
+  <img src="docs/screenshots/07-ai-chat.jpg" alt="Nex AI chat" width="49%">
+  <br><sub><b>Asset detail + linked Nex AI</b> &nbsp;·&nbsp; <b>Nex AI chat</b> with asset focus and Menu &amp; Tools</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/05-cash-dividends.jpg" alt="Cash & wallets and dividends calendar" width="49%">
+  <img src="docs/screenshots/09-portfolio-history.jpg" alt="Portfolio history vs inflation" width="49%">
+  <br><sub><b>Cash &amp; wallets + dividends calendar</b> &nbsp;·&nbsp; <b>Portfolio history vs inflation</b></sub>
+</p>
+
+<details>
+<summary><b>More screenshots</b> — add asset, news, dividends month view, Menu &amp; Tools, settings, Thai UI, guest mode</summary>
+
+<p align="center">
+  <img src="docs/screenshots/02-add-asset.jpg" alt="Add asset" width="49%">
+  <img src="docs/screenshots/04-news.jpg" alt="Latest news" width="49%">
+</p>
+<p align="center">
+  <img src="docs/screenshots/06-dividends-month.jpg" alt="Dividends month view" width="49%">
+  <img src="docs/screenshots/08-menu-tools.jpg" alt="Menu & Tools" width="49%">
+</p>
+<p align="center">
+  <img src="docs/screenshots/10-settings.jpg" alt="Settings" width="32%">
+  <img src="docs/screenshots/11-language-th.jpg" alt="Thai UI" width="32%">
+  <img src="docs/screenshots/12-guest-mode.jpg" alt="Guest mode" width="32%">
+</p>
+
+</details>
